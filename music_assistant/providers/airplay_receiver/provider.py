@@ -60,6 +60,7 @@ from music_assistant.helpers.util import (
 )
 from music_assistant.models.media_capabilities import SourceControlValue
 from music_assistant.models.plugin import PluginProvider
+from music_assistant.providers.airplay_receiver.dacp import DacpRemote, DacpUnavailableError
 from music_assistant.providers.airplay_receiver.helpers import get_shairport_sync_binary
 from music_assistant.providers.airplay_receiver.metadata import MdnsService, MetadataReader
 
@@ -74,6 +75,14 @@ if TYPE_CHECKING:
     from music_assistant.models.player import Player
 
 SUPPORTED_FEATURES = {ProviderFeature.AUDIO_SOURCE}
+
+# MA source controls and the DACP commands the AirPlay client takes for them
+_DACP_COMMANDS = {
+    SourceControl.PLAY: "play",
+    SourceControl.PAUSE: "pause",
+    SourceControl.NEXT: "nextitem",
+    SourceControl.PREVIOUS: "previtem",
+}
 
 # seconds the silence nudge waits for the audio pipe's consumer to reattach
 AUDIO_PIPE_READER_TIMEOUT = 1.0
@@ -173,6 +182,14 @@ class _ReceiverDaemon:
     # the mDNS service published on behalf of the running shairport-sync process
     mdns_info: AsyncServiceInfo | None = None
     mdns_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # remote control of the AirPlay client streaming to this receiver
+    dacp: DacpRemote = field(default_factory=DacpRemote)
+    # volumes the client reported that are being applied to the player, to tell its own
+    # changes from the player's
+    client_volumes: list[int] = field(default_factory=list)
+    # paused from Music Assistant over DACP: the client then ends its AirPlay session,
+    # which must not release the paused player (a later PLAY resumes it over DACP)
+    remote_paused: bool = False
 
     def cover_art_path(self, img_hash: str) -> str:
         """
@@ -325,12 +342,60 @@ class AirPlayReceiverProvider(PluginProvider):
         value: SourceControlValue = None,
     ) -> None:
         """
-        Handle source control commands (no-op: AirPlay receiver is passive).
+        Forward a playback control command to the AirPlay client over DACP.
 
-        The AudioSource advertises no control capabilities, so MA will not invoke
-        any actions here. Override exists only to satisfy the contract.
+        :param source_id: The AudioSource.item_id the command applies to.
+        :param action: The control action to perform.
+        :param value: Unused, AirPlay transport commands take no payload.
         """
-        del source_id, action
+        del value
+        command = _DACP_COMMANDS.get(action)
+        daemon = self._daemons.get(source_id)
+        if command is None or daemon is None:
+            return
+        if action == SourceControl.PLAY and self._stopped_while_streaming(daemon):
+            # a client that never stopped streaming reports nothing that would start the
+            # player, and the play is only for one that paused after the player stopped
+            player_id = daemon.active_player_id or self.mass.players.resolve_player_id(
+                daemon.player_id
+            )
+            daemon.active_player_id = player_id
+            daemon.pending_start_task = self.mass.create_task(
+                self._start_playback(daemon, player_id)
+            )
+            self.mass.create_task(self._resume_client(daemon))
+            return
+        try:
+            await daemon.dacp.send(
+                self.mass.discovery.aiozc.zeroconf, self.mass.http_session, command
+            )
+        except DacpUnavailableError as err:
+            if action == SourceControl.PLAY and not daemon.client_active:
+                # the paused client is gone: give the player its own queue back
+                self._clear_active_player(daemon)
+            raise UnsupportedFeaturedException(
+                f"The AirPlay client cannot be controlled remotely: {err}"
+            ) from err
+        if action == SourceControl.PAUSE:
+            self._remote_pause(daemon)
+
+    async def on_volume_change(self, source_id: str, volume: int) -> None:
+        """
+        Move the AirPlay client's volume slider to the player's new volume.
+
+        :param source_id: The AudioSource.item_id currently streaming.
+        :param volume: The new volume level (0-100).
+        """
+        daemon = self._daemons.get(source_id)
+        # without a session the client reports no volume to check the steps against
+        if daemon is None or not daemon.client_active or not daemon.dacp.available:
+            return
+        # a change the client itself reported comes back here: do not send it back
+        if volume in daemon.client_volumes:
+            return
+        # the walk takes a second or two and MA waits for this hook before it sets the
+        # player's own volume, so it runs in the background
+        self.mass.create_task(self._sync_client_volume(daemon, volume))
 
     async def on_source_selected(
         self,
@@ -378,6 +443,12 @@ class AirPlayReceiverProvider(PluginProvider):
         # get_stream_details) because this hook runs for every stream request,
         # get_stream_details only once per session.
         daemon.in_use_by_player = owner_player_id
+        # a new selection ends the pause, here or on another player. A paused player that
+        # only reopens its stream stays paused
+        session = self.mass.players.audio_sources.get(owner_player_id)
+        if session is None or not session.paused:
+            daemon.paused_player_id = None
+            daemon.remote_paused = False
         # Record this request's session id so a later on_source_unselected can
         # tell whether it is the live teardown or a stale callback from a
         # superseded same-queue request.
@@ -404,6 +475,22 @@ class AirPlayReceiverProvider(PluginProvider):
         daemon.active_session_id = None
         if daemon.in_use_by_player == owner_player_id:
             daemon.in_use_by_player = None
+
+    async def on_source_released(self, source_id: str, player_id: str) -> None:
+        """
+        Forget a pause of the AirPlay client once its player lets go of the source.
+
+        :param source_id: The AudioSource.item_id that was released.
+        :param player_id: The player that let it go.
+        """
+        daemon = self._daemons.get(source_id)
+        if daemon is None or daemon.paused_player_id != player_id:
+            return
+        daemon.paused_player_id = None
+        daemon.remote_paused = False
+        if not daemon.client_active:
+            # nothing is left that a PLAY over DACP could resume
+            self._forget_remote(daemon)
 
     async def resolve_image(self, path: str) -> bytes:
         """
@@ -572,6 +659,7 @@ class AirPlayReceiverProvider(PluginProvider):
                     audio_format=self._audio_format,
                 )
             },
+            # available once the client offers a DACP remote (see _update_controls)
             can_play_pause=False,
             can_seek=False,
             can_next_previous=False,
@@ -998,8 +1086,21 @@ class AirPlayReceiverProvider(PluginProvider):
         if "metadata_start" in metadata:
             return
 
+        # The client's DACP remote (sent as separate items, not with mden)
+        if {"dacp_id", "active_remote", "client_ip"} & metadata.keys():
+            daemon.dacp.update(
+                dacp_id=metadata.get("dacp_id"),
+                active_remote=metadata.get("active_remote"),
+                client_ip=metadata.get("client_ip"),
+            )
+            self._update_controls(daemon)
+            return
+
         # Handle volume changes from AirPlay client
-        if "volume" in metadata and daemon.in_use_by_player:
+        if "airplay_volume" in metadata:
+            daemon.dacp.airplay_volume = metadata["airplay_volume"]
+        # the steps of our own volume walk are echoed back: not a user change
+        if "volume" in metadata and daemon.in_use_by_player and not daemon.dacp.volume_echo:
             self._handle_volume_change(daemon, metadata["volume"])
 
         # Update source metadata fields
@@ -1032,6 +1133,7 @@ class AirPlayReceiverProvider(PluginProvider):
             return
         if play_state == "resumed":
             self._cancel_pending_pause(daemon)
+            daemon.remote_paused = False
             if not (player_id := daemon.paused_player_id):
                 return
             daemon.paused_player_id = None
@@ -1049,22 +1151,41 @@ class AirPlayReceiverProvider(PluginProvider):
             self._set_client_active(daemon, True)
             # a new client session replaces a start that still waits for its player
             self._stop_waiting(daemon)
+            # the session a PLAY over DACP opens after our pause plays on the paused player
+            paused_player_id = None
+            if daemon.remote_paused:
+                paused_player_id = daemon.paused_player_id
+                daemon.remote_paused = False
+                daemon.paused_player_id = None
             # Initiate playback via the standard play_media flow on the target player
-            if not daemon.in_use_by_player:
+            # (a paused player can hold a stream open that it reopened)
+            if paused_player_id or not daemon.in_use_by_player:
                 if daemon.pending_start_task and not daemon.pending_start_task.done():
                     # a start is already in flight; a second one would double play_media
                     # and leave the first task untracked for teardown cancellation
                     return
-                target_player_id = self.mass.players.resolve_player_id(daemon.player_id)
+                target_player_id = paused_player_id or self.mass.players.resolve_player_id(
+                    daemon.player_id
+                )
                 self.logger.info("Starting AirPlay playback on player %s", target_player_id)
                 daemon.active_player_id = target_player_id
                 daemon.pending_start_task = self.mass.create_task(
                     self._start_playback(daemon, target_player_id)
                 )
+        elif play_state == "stopped" and daemon.remote_paused and daemon.paused_player_id:
+            # the client ends its session a few seconds after we pause it: the player stays
+            # paused on the source, so PLAY reaches us and resumes the client over DACP
+            self.logger.info("AirPlay client ended its session after a pause from Music Assistant")
+            # unknown until the next session reports it
+            daemon.dacp.airplay_volume = None
+            daemon.first_volume_event_received = False
+            self._set_client_active(daemon, False)
         elif play_state == "stopped":
             self.logger.info("AirPlay playback stopped")
             self._cancel_pending_pause(daemon)
             daemon.paused_player_id = None
+            daemon.remote_paused = False
+            self._forget_remote(daemon)
             # Reset volume event flag for next session
             daemon.first_volume_event_received = False
             # Get the current player before clearing
@@ -1082,14 +1203,18 @@ class AirPlayReceiverProvider(PluginProvider):
                     self.mass.players.cmd_stop(current_player_id)
                 )
 
-    async def _pause_after_flush(self, daemon: _ReceiverDaemon, player_id: str) -> None:
+    async def _pause_after_flush(
+        self, daemon: _ReceiverDaemon, player_id: str, delay: float | None = None
+    ) -> None:
         """
         Show the player as paused once a flush of the AirPlay client is not followed by a resume.
 
         :param daemon: The receiver whose AirPlay client flushed.
         :param player_id: The player streaming the receiver's source.
+        :param delay: Seconds to wait for a resume (FLUSH_PAUSE_DELAY when not given), 0 for
+            a pause we sent ourselves.
         """
-        await asyncio.sleep(FLUSH_PAUSE_DELAY)
+        await asyncio.sleep(FLUSH_PAUSE_DELAY if delay is None else delay)
         daemon.pending_pause_task = None
         if daemon.in_use_by_player != player_id:
             return
@@ -1104,6 +1229,76 @@ class AirPlayReceiverProvider(PluginProvider):
             )
         except Exception as err:  # noqa: BLE001 - player code, a resume still plays on
             self.logger.debug("Failed to pause player %s: %s", player_id, err)
+
+    def _remote_pause(self, daemon: _ReceiverDaemon) -> None:
+        """
+        Pause the player at once after a pause was sent to the AirPlay client.
+
+        The flush that follows would pause it too, but only after the delay that tells a
+        pause from a seek, which a pause from Music Assistant does not need.
+
+        :param daemon: The receiver whose AirPlay client was paused.
+        """
+        if daemon.paused_player_id:
+            # the flush paused the player already
+            daemon.remote_paused = True
+        elif player_id := daemon.in_use_by_player:
+            daemon.remote_paused = True
+            self._cancel_pending_pause(daemon)
+            daemon.pending_pause_task = self.mass.create_task(
+                self._pause_after_flush(daemon, player_id, delay=0)
+            )
+
+    async def _resume_client(self, daemon: _ReceiverDaemon) -> None:
+        """
+        Send a play to the AirPlay client, logging when it cannot be reached.
+
+        :param daemon: The receiver whose client to resume.
+        """
+        try:
+            await daemon.dacp.send(
+                self.mass.discovery.aiozc.zeroconf, self.mass.http_session, "play"
+            )
+        except DacpUnavailableError as err:
+            self.logger.debug("Could not send a play to the AirPlay client: %s", err)
+
+    def _stopped_while_streaming(self, daemon: _ReceiverDaemon) -> bool:
+        """
+        Return whether the player was stopped while the AirPlay client streams on.
+
+        :param daemon: The receiver the AirPlay client streams to.
+        """
+        return (
+            daemon.client_active
+            and daemon.in_use_by_player is None
+            and daemon.paused_player_id is None
+            and (daemon.pending_start_task is None or daemon.pending_start_task.done())
+        )
+
+    def _forget_remote(self, daemon: _ReceiverDaemon) -> None:
+        """
+        Forget the remote control of the AirPlay client, and the controls it offered.
+
+        :param daemon: The receiver the client streamed to.
+        """
+        daemon.dacp.clear()
+        self._update_controls(daemon)
+
+    def _update_controls(self, daemon: _ReceiverDaemon) -> None:
+        """
+        Offer the playback controls of a receiver's source while its client can be controlled.
+
+        :param daemon: The receiver whose source to update.
+        """
+        available = daemon.dacp.available
+        if daemon.audio_source.can_play_pause == available:
+            return
+        daemon.audio_source = replace(
+            daemon.audio_source, can_play_pause=available, can_next_previous=available
+        )
+        if daemon.active_player_id:
+            self.mass.players.audio_sources.refresh(daemon.active_player_id, daemon.audio_source)
+        self.mass.players.trigger_player_update(daemon.player_id)
 
     def _cancel_pending_pause(self, daemon: _ReceiverDaemon) -> None:
         """Cancel the pause a flush of the AirPlay client scheduled, if it is still waiting."""
@@ -1223,10 +1418,40 @@ class AirPlayReceiverProvider(PluginProvider):
             volume,
             player_id,
         )
+        self.mass.create_task(self._apply_client_volume(daemon, player_id, volume))
+
+    async def _apply_client_volume(
+        self, daemon: _ReceiverDaemon, player_id: str, volume: int
+    ) -> None:
+        """
+        Set a player to a volume the AirPlay client reported.
+
+        :param daemon: The receiver the client streams to.
+        :param player_id: The player to set the volume of.
+        :param volume: The volume level (0-100) the client reported.
+        """
+        # a slow player still applies older reports while newer ones come in
+        daemon.client_volumes.append(volume)
         try:
-            self.mass.create_task(self.mass.players.cmd_volume_set(player_id, volume))
+            await self.mass.players.cmd_volume_set(player_id, volume)
         except UnsupportedFeaturedException:
             self.logger.debug("Player %s does not support volume control", player_id)
+        finally:
+            daemon.client_volumes.remove(volume)
+
+    async def _sync_client_volume(self, daemon: _ReceiverDaemon, volume: int) -> None:
+        """
+        Move the AirPlay client's volume to the given level, logging when it cannot.
+
+        :param daemon: The receiver daemon whose client to adjust.
+        :param volume: The target volume level (0-100).
+        """
+        try:
+            await daemon.dacp.set_volume(
+                self.mass.discovery.aiozc.zeroconf, self.mass.http_session, volume
+            )
+        except DacpUnavailableError as err:
+            self.logger.debug("Could not sync the AirPlay client volume: %s", err)
 
     def _update_source_metadata(self, daemon: _ReceiverDaemon, metadata: dict[str, Any]) -> None:
         """

@@ -40,6 +40,7 @@ async def provider(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[MagicMock]
     daemon.pending_start_task = None
     daemon.pending_pause_task = None
     daemon.paused_player_id = None
+    daemon.remote_paused = False
     daemon.audio_source.uri = "airplay_receiver://audio_source/receiver1"
     mock.daemon = daemon
 

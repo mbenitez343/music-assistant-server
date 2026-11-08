@@ -182,7 +182,11 @@ async def test_marker_between_items_in_one_read_is_delivered(pipe_path: str) -> 
             + _item("ssnc", "mdst", b"1234"),
         )
         await _wait_for(lambda: len(updates) == 3)
-        assert updates == [{"volume": 50}, {"play_state": "playing"}, {"metadata_start": True}]
+        assert updates == [
+            {"volume": 50, "airplay_volume": -15.0},
+            {"play_state": "playing"},
+            {"metadata_start": True},
+        ]
     finally:
         await reader.stop()
 
@@ -279,3 +283,26 @@ async def test_text_fields_survive_invalid_utf8() -> None:
     assert reader._current_metadata["artist"] == "Daft Punk"
     assert reader._current_metadata["album"] == "Discovery\x00"
     assert reader._current_metadata["title"] == "One More Time"
+
+
+async def test_dacp_identifiers_are_reported(pipe_path: str) -> None:
+    """The client's DACP id, Active-Remote token and address reach the provider at once."""
+    received: list[dict[str, Any]] = []
+    reader = MetadataReader(pipe_path, logging.getLogger(__name__), received.append)
+    reader._parse_xml_item(_item_xml("ssnc", "daid", b"A1B2C3D4E5F60718"))
+    reader._parse_xml_item(_item_xml("ssnc", "acre", b"1234567890"))
+    reader._parse_xml_item(_item_xml("ssnc", "clip", b"192.0.2.10"))
+    await asyncio.gather(*reader._background_tasks)
+    assert received == [
+        {"dacp_id": "A1B2C3D4E5F60718"},
+        {"active_remote": "1234567890"},
+        {"client_ip": "192.0.2.10"},
+    ]
+
+
+async def test_volume_report_carries_the_airplay_db_value(pipe_path: str) -> None:
+    """A pvol report keeps the raw AirPlay dB value next to the percentage."""
+    received: list[dict[str, Any]] = []
+    reader = MetadataReader(pipe_path, logging.getLogger(__name__), received.append)
+    await reader._process_metadata_item("ssnc", "pvol", "-15.00,-43.34,-96.30,0.00")
+    assert received == [{"volume": 50, "airplay_volume": -15.0}]

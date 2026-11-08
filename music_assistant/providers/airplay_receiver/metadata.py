@@ -385,7 +385,12 @@ class MetadataReader:
             self._parse_volume(data)
             # Send volume updates immediately (not batched with mden)
             if self.on_metadata and "volume" in self._current_metadata:
-                self.on_metadata({"volume": self._current_metadata["volume"]})
+                self.on_metadata(
+                    {
+                        "volume": self._current_metadata["volume"],
+                        "airplay_volume": self._current_metadata["airplay_volume"],
+                    }
+                )
         elif code == "prgr":  # Progress
             self._parse_progress(data)
             # Send progress updates immediately (not batched with mden)
@@ -394,6 +399,10 @@ class MetadataReader:
         elif code == "svrg":  # mDNS service to publish (mdns_backend = "metadata")
             if self.on_metadata and (service := self._parse_mdns_service(data)):
                 self.on_metadata({"mdns_service": service})
+        elif code in ("daid", "acre", "clip") and self.on_metadata:
+            # the client's DACP id, Active-Remote token and address, for remote control
+            key = {"daid": "dacp_id", "acre": "active_remote", "clip": "client_ip"}[code]
+            self.on_metadata({key: data})
 
     def _parse_volume(self, data: str) -> None:
         """
@@ -409,6 +418,7 @@ class MetadataReader:
             parts = data.split(",")
             if len(parts) >= 1:
                 airplay_volume = float(parts[0])
+                self._current_metadata["airplay_volume"] = airplay_volume
                 # -144.0 means muted
                 if airplay_volume <= -144.0:
                     volume_percent = 0

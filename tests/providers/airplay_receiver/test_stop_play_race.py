@@ -29,6 +29,7 @@ def provider() -> MagicMock:
     daemon.active_player_id = "player1"
     daemon.active_session_id = "session1"
     daemon.pending_stop_task = None
+    daemon.remote_paused = False
     daemon.audio_source.uri = "airplay://source"
     mock.daemon = daemon
     mock._write_silence_to_unblock_stream = AsyncMock()
